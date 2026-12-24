@@ -150,13 +150,42 @@ def compose_output(directory: Path, args: list[str], *, check: bool = True) -> s
 
 
 def docker_checks(directory: Path, result: dict) -> None:
-    web_port = compose_output(directory, ["port", "shibaclaw-web", "3000"], check=False)
-    assert not web_port, f"shibaclaw-web unexpectedly publishes port 3000: {web_port}"
+    web_container_id = compose_output(directory, ["ps", "-q", "shibaclaw-web"])
+    web_ports_raw = command_output([
+        "docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}",
+        web_container_id,
+    ])
+    result["docker_port_bindings"] = {
+        "shibaclaw_web_network_settings_ports_raw": web_ports_raw,
+    }
+    web_ports = json.loads(web_ports_raw)
+    web_bindings = [
+        {"container_port": container_port, **binding}
+        for container_port, bindings in web_ports.items()
+        for binding in (bindings or [])
+        if binding.get("HostPort") or binding.get("HostIp")
+    ]
+    assert not web_bindings, (
+        f"shibaclaw-web unexpectedly has host port bindings: {web_bindings}"
+    )
     result["checks"]["shibaclaw_web_has_no_host_port"] = True
 
+    gateway_container_id = compose_output(directory, ["ps", "-q", "shibaclaw-gateway"])
+    gateway_ports_raw = command_output([
+        "docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}",
+        gateway_container_id,
+    ])
+    result["docker_port_bindings"][
+        "shibaclaw_gateway_network_settings_ports_raw"
+    ] = gateway_ports_raw
+    gateway_ports = json.loads(gateway_ports_raw)
     for port in (19999, 19998):
-        binding = compose_output(directory, ["port", "shibaclaw-gateway", str(port)])
-        assert binding == f"127.0.0.1:{port}", f"unexpected gateway binding: {binding}"
+        bindings = gateway_ports.get(f"{port}/tcp")
+        assert bindings, f"gateway port {port}/tcp has no host binding: {gateway_ports_raw}"
+        host_ips = {binding.get("HostIp") for binding in bindings}
+        assert host_ips == {"127.0.0.1"}, (
+            f"gateway port {port}/tcp is not loopback-only: {bindings}"
+        )
     result["checks"]["gateway_ports_loopback_only"] = True
 
     container_id = compose_output(directory, ["ps", "-q", "traefik"])

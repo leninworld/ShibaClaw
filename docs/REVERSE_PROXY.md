@@ -24,9 +24,20 @@ shibaclaw web --host 127.0.0.1 --port 3000 --with-gateway
 
 The supplied `docker-compose.yml` already publishes ports `3000`, `19999` and
 `19998` on host loopback only. Proxy host port `3000` and do not change the
-gateway port bindings to public addresses. If the proxy is in another
-container, attach it to a private Docker network and address
-`shibaclaw-web:3000` there instead of publishing the gateway ports.
+gateway port bindings to public addresses. For a host-installed proxy in front
+of the Compose deployment, the WebUI sees the Docker bridge gateway (or
+`docker-proxy`) as its peer, not `127.0.0.1`. Find the Compose network gateway
+with:
+
+```bash
+docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'
+```
+
+Set `FORWARDED_ALLOW_IPS` on `shibaclaw-web` to that exact address so Uvicorn
+accepts `X-Forwarded-Proto`; otherwise OAuth callback URLs can incorrectly use
+`http://`. Uvicorn's default loopback trust applies only to a native install.
+If the proxy is in another container, attach it to a private Docker network and
+address `shibaclaw-web:3000` there instead of publishing the gateway ports.
 
 ## Nginx
 
@@ -240,6 +251,7 @@ networks:
     ipam:
       config:
         - subnet: 172.30.0.0/24
+          ip_range: 172.30.0.128/25
   traefik-public:
 
 volumes:
@@ -253,8 +265,12 @@ service name. Adding `shibaclaw-proxy` does not replace that network or change
 the gateway connection. `traefik-public` gives Traefik outbound access for
 ACME without attaching it to the gateway network. The browser still uses the
 public HTTPS host, while the gateway ports `19999` and `19998` retain their
-existing loopback-only host bindings. Docker discovery supplies the private
-service address, preserves forwarded headers, and upgrades `/ws`.
+existing loopback-only host bindings. The IPAM range assigns dynamic service
+addresses only from `172.30.0.128/25`, keeping Traefik's pinned `.2` address
+available regardless of container startup order. Docker discovery supplies
+the private service address, and `FORWARDED_ALLOW_IPS` permits the WebUI to
+accept Traefik's forwarded headers. The CI e2e checks the `/ws` `101` upgrade,
+reconnection after a proxy restart, and authenticated chat.
 
 Mounting the Docker socket gives Traefik root-equivalent control of the Docker
 host even when the mount is read-only. Protect access to the Traefik container.
@@ -263,6 +279,12 @@ acceptable in your environment.
 
 ## Security and forwarded headers
 
+- `/api/auth/setup` is under the public `/api/auth/` prefix and creates the
+  administrator account for its first caller. Create the administrator before
+  the hostname is reachable from untrusted networks: open
+  `http://127.0.0.1:3000` on the host, use an SSH tunnel such as
+  `ssh -L 3000:127.0.0.1:3000 host`, or keep the proxy restricted to trusted
+  clients until setup is complete.
 - Leave WebUI authentication enabled. It is enabled by default; do not set
   `SHIBACLAW_AUTH=false` on a remotely reachable deployment. TLS protects the
   login token and WebSocket authentication message in transit.
@@ -270,12 +292,13 @@ acceptable in your environment.
   and keep gateway ports `19999` and `19998` private.
 - ShibaClaw does not install Starlette `TrustedHostMiddleware`, so enforce the
   allowed hostname at the proxy and pass one canonical `Host` value upstream.
-- Uvicorn processes proxy headers only from trusted peers. A same-host native
-  proxy connecting over `127.0.0.1` matches Uvicorn's default trust boundary.
-  For a containerized or multi-hop proxy, set Uvicorn's
-  `FORWARDED_ALLOW_IPS` environment variable on `shibaclaw-web` to the exact
-  proxy IP or private proxy subnet. Do not use `*` unless untrusted clients
-  cannot reach the WebUI listener.
+- Uvicorn processes proxy headers only from trusted peers. A same-host proxy
+  connecting to a native install over `127.0.0.1` matches Uvicorn's default
+  trust boundary. A host-installed proxy connecting to the Docker-published
+  WebUI port must instead set `FORWARDED_ALLOW_IPS` on `shibaclaw-web` to the
+  Compose network gateway shown above. For another containerized or multi-hop
+  proxy, set it to the exact proxy IP or private proxy subnet. Do not use `*`
+  unless untrusted clients cannot reach the WebUI listener.
 - The public scheme and host matter because WebUI OAuth flows build callback
   URLs from the request. Preserve `Host` and `X-Forwarded-Proto` as shown. If
   OpenRouter still receives the wrong callback base, set
@@ -297,24 +320,29 @@ documentation-only PR is based, Python 3.13.18, Google Chrome 159.0.8154.113,
 Nginx 1.31.11, Caddy v2.11.9 and Traefik 3.8.3.
 
 Each native proxy was checked for a valid HTTPS chain and hostname, an HTTP to
-HTTPS redirect, first-run admin setup, a fresh login, rejection of an
-unauthenticated API request and WebSocket, an authenticated chat reply from a
-local OpenAI-compatible provider, and automatic `/ws` reconnection after the
-proxy was stopped for five seconds and restarted. The reconnect check sent a
-second chat message without reloading the page.
+HTTPS redirect, first-run admin setup through the proxy on a private test host,
+a fresh login, rejection of an unauthenticated API request and WebSocket, an
+authenticated chat reply from a local OpenAI-compatible provider, and
+automatic `/ws` reconnection after the proxy was stopped for five seconds and
+restarted. The reconnect check sent a second chat message without reloading
+the page.
 
 The local test replaced `shiba.example.com` with `shiba.test`, used a local CA
 and certificate instead of a public certificate or ACME, and used unprivileged
-local ports 18081 for HTTP and 18444 for HTTPS instead of ports 80 and 443.
-Public ACME issuance was not verified.
+local ports instead of ports 80 and 443. Public ACME issuance was not verified.
+The host-installed-proxy-to-Docker-published-port path described above was not
+covered by these verified setups.
 
 <<TRAEFIK_DOCKER_VERIFICATION>>
 
 ## Post-deployment checklist
 
-1. Validate the certificate chain and hostname from a client machine.
-2. Confirm HTTP redirects to HTTPS where configured.
-3. Complete first-run admin setup, then open a fresh session and log in.
+1. Before allowing untrusted network access, complete first-run administrator
+   setup locally, through an SSH tunnel, or with the proxy restricted to
+   trusted clients.
+2. Validate the certificate chain and hostname from a client machine.
+3. Confirm HTTP redirects to HTTPS where configured, then open a fresh session
+   and log in.
 4. Confirm an unauthenticated API request and WebSocket are refused.
 5. Send a chat message and receive an authenticated assistant reply.
 6. Confirm `/ws` receives `101 Switching Protocols`.
